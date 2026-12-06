@@ -1256,24 +1256,46 @@ return server;
 // ── HTTP transport ───────────────────────────────────────────────────────────
 
 const app = express();
-app.use(express.json({ limit: '20mb' }));
+// No global body parser: JSON bodies are parsed per route, AFTER the auth gate, so an unauthenticated
+// caller can't make the process buffer/parse a body at all.
 
-// Auth gate. MCP_AUTH_TOKEN holds a comma-separated list of allowed tokens, each optionally
-// "label:token" (e.g. "karan:abc123,anjan:def456"). Any match authorizes; revoke one person by
-// deleting their entry. If unset, /mcp is open (local dev only). /health always stays open.
-const parseTokens = v => (v || '')
-  .split(',').map(s => s.trim()).filter(Boolean)
-  .map(s => { const i = s.indexOf(':'); return i > 0 ? { label: s.slice(0, i), token: s.slice(i + 1) } : { label: 'token', token: s }; })
-  .filter(t => t.token);
-const AUTH_TOKENS = parseTokens(process.env.MCP_AUTH_TOKEN);
+// Auth gate. MCP_AUTH_TOKEN holds a comma-separated list of allowed tokens, each "label:token"
+// (e.g. "karan:abc123,anjan:def456"); a bare token (no label) is still accepted on /mcp for backward
+// compatibility. Any match authorizes; revoke one person by deleting their entry. /mcp FAILS CLOSED (503)
+// when no valid token is configured, unless MCP_ALLOW_OPEN=1 (local dev only). /health always stays open.
+const MIN_TOKEN_LEN = 24;
+function parseTokens(v, name, { strict }) {
+  const out = [];
+  for (const entry of String(v || '').split(',').map(s => s.trim()).filter(Boolean)) {
+    const i = entry.indexOf(':');
+    const label = i >= 0 ? entry.slice(0, i).trim() : '';
+    const token = i >= 0 ? entry.slice(i + 1).trim() : entry;
+    let why = null;
+    if (i === 0 || (i > 0 && !label)) why = 'empty label';
+    else if (!token) why = 'empty token';
+    else if (i < 0 && strict) why = "missing 'label:' prefix";
+    else if (token.length < MIN_TOKEN_LEN && strict) why = `token shorter than ${MIN_TOKEN_LEN} chars`;
+    if (why) { console.error(`${name}: ignoring an invalid entry (${why}).`); continue; }
+    if (token.length < MIN_TOKEN_LEN) console.warn(`${name}: token for '${label || 'token'}' is shorter than ${MIN_TOKEN_LEN} chars — rotate it to a longer random value.`);
+    out.push({ label: label || 'token', token });
+  }
+  if (v && String(v).trim() && !out.length) console.error(`${name} is set but contains no valid entries — treated as unset (fail closed).`);
+  return out;
+}
+const AUTH_TOKENS = parseTokens(process.env.MCP_AUTH_TOKEN, 'MCP_AUTH_TOKEN', { strict: false });
+const MCP_ALLOW_OPEN = process.env.MCP_ALLOW_OPEN === '1';
 // Indexed Brain has its own token list and its own endpoint (/brain/mcp). The two lists are strictly
-// separate: a Brain token is refused on /mcp (even in /mcp's open dev mode) and a main token is never
-// accepted on /brain/mcp. If a token appears in both lists, Brain is disabled (fail closed).
-let BRAIN_TOKENS = parseTokens(process.env.BRAIN_MCP_TOKEN);
+// separate: a Brain token is refused on /mcp and a main token is never accepted on /brain/mcp. Brain
+// entries must be 'label:token' with a token of at least MIN_TOKEN_LEN chars. If a token appears in both
+// lists, Brain is disabled (fail closed).
+let BRAIN_TOKENS = parseTokens(process.env.BRAIN_MCP_TOKEN, 'BRAIN_MCP_TOKEN', { strict: true });
 if (BRAIN_TOKENS.some(b => AUTH_TOKENS.some(t => t.token === b.token))) {
   console.error('BRAIN_MCP_TOKEN shares a token with MCP_AUTH_TOKEN — /brain/mcp disabled until they are distinct.');
   BRAIN_TOKENS = [];
 }
+if (!AUTH_TOKENS.length) console.error(MCP_ALLOW_OPEN ? 'MCP_AUTH_TOKEN unset and MCP_ALLOW_OPEN=1 — /mcp is OPEN (local dev only).' : 'MCP_AUTH_TOKEN unset — /mcp disabled (503). Set MCP_ALLOW_OPEN=1 for local dev.');
+// 'Authorization: Bearer <token>', scheme case-insensitive, surrounding whitespace ignored.
+const bearer = req => { const m = /^\s*Bearer\s+(\S+)\s*$/i.exec(req.headers['authorization'] || ''); return m ? m[1] : ''; };
 
 function tokenMatch(provided, list = AUTH_TOKENS) {
   const a = Buffer.from(String(provided));
@@ -1286,12 +1308,14 @@ function tokenMatch(provided, list = AUTH_TOKENS) {
 }
 
 app.use('/mcp', (req, res, next) => {
-  const hdr = req.headers['authorization'] || '';
-  const provided = hdr.startsWith('Bearer ') ? hdr.slice(7) : (req.query.token || '');
+  const provided = bearer(req) || (typeof req.query.token === 'string' ? req.query.token.trim() : '');
   if (provided && BRAIN_TOKENS.length && tokenMatch(provided, BRAIN_TOKENS)) {
     res.status(401).json({ error: 'Unauthorized — missing or invalid token' }); return;
   }
-  if (!AUTH_TOKENS.length) return next();
+  if (!AUTH_TOKENS.length) {
+    if (MCP_ALLOW_OPEN) { req.mcpUser = 'open-dev'; return next(); }
+    res.status(503).json({ error: 'MCP endpoint not configured' }); return;
+  }
   const who = provided && tokenMatch(provided);
   if (!who) { res.status(401).json({ error: 'Unauthorized — missing or invalid token' }); return; }
   req.mcpUser = who;
@@ -1300,7 +1324,7 @@ app.use('/mcp', (req, res, next) => {
 
 const transports = {};
 
-app.post('/mcp', async (req, res) => {
+app.post('/mcp', express.json({ limit: '20mb' }), async (req, res) => {
   const sid = req.headers['mcp-session-id'];
   if (sid) {
     // Known session: route to it. Unknown session (e.g. after a server restart or deploy):
@@ -1339,37 +1363,23 @@ app.delete('/mcp', async (req, res) => {
 // query strings end up in proxy/access logs. Fails closed (503) when BRAIN_MCP_TOKEN is unset.
 app.use('/brain', (req, res, next) => {
   if (!BRAIN_TOKENS.length) { res.status(503).json({ error: 'Brain endpoint not configured' }); return; }
-  const hdr = req.headers['authorization'] || '';
-  const provided = hdr.startsWith('Bearer ') ? hdr.slice(7) : '';
+  const provided = bearer(req);
   const who = provided && !('token' in req.query) && tokenMatch(provided, BRAIN_TOKENS);
   if (!who) { res.status(401).json({ error: 'Unauthorized' }); return; }
   req.brainUser = who;
   next();
 });
 
-const brainTransports = {}; // separate from `transports`: /mcp session ids are never valid here, and vice versa
-
-function brainSession(req, res) {
-  const sid = req.headers['mcp-session-id'];
-  const s = sid && brainTransports[sid];
-  if (!s || s.who !== req.brainUser) { res.status(404).json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Session not found' } }); return null; }
-  return s.transport;
-}
-
-app.post('/brain/mcp', async (req, res) => {
+// Stateless: every POST gets a fresh McpServer + transport that is torn down when the response closes.
+// Brain's tools are read-only and need no session state, so nothing accumulates in memory no matter how
+// many sessions Brain opens without a DELETE, and /mcp session ids mean nothing here.
+app.post('/brain/mcp', express.json({ limit: '256kb' }), async (req, res) => {
+  const who = req.brainUser;
+  const server = buildBrainServer({ fetchRow: sbGetBrain, who });
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on('close', () => { transport.close().catch(() => {}); server.close().catch(() => {}); });
   try {
-    if (req.headers['mcp-session-id']) {
-      const t = brainSession(req, res); if (!t) return;
-      await t.handleRequest(req, res, req.body);
-      return;
-    }
-    const who = req.brainUser;
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => randomUUID(),
-      onsessioninitialized: id => { brainTransports[id] = { transport, who }; },
-    });
-    transport.onclose = () => { if (transport.sessionId) delete brainTransports[transport.sessionId]; };
-    await buildBrainServer({ fetchRow: sbGetBrain, who }).connect(transport);
+    await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
   } catch (e) {
     console.error('brain transport error:', e?.message || e);
@@ -1377,18 +1387,10 @@ app.post('/brain/mcp', async (req, res) => {
   }
 });
 
-app.get('/brain/mcp', async (req, res) => {
-  if (!req.headers['mcp-session-id']) { res.status(400).json({ error: 'Invalid or missing session ID' }); return; }
-  const t = brainSession(req, res); if (!t) return;
-  await t.handleRequest(req, res);
-});
-
-app.delete('/brain/mcp', async (req, res) => {
-  const sid = req.headers['mcp-session-id'];
-  const s = sid && brainTransports[sid];
-  if (s && s.who === req.brainUser) { await s.transport.close(); delete brainTransports[sid]; }
-  res.status(204).end();
-});
+// No server-initiated streams or sessions to end in stateless mode.
+const brainNoSession = (req, res) => res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0', id: null, error: { code: -32000, message: 'Method not allowed (stateless endpoint — use POST)' } });
+app.get('/brain/mcp', brainNoSession);
+app.delete('/brain/mcp', brainNoSession);
 
 app.get('/health', async (_, res) => {
   try {

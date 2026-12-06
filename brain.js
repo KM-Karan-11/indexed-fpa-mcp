@@ -10,10 +10,14 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
 // ── Client aliases ───────────────────────────────────────────────────────────
-// Canonical name (as Brain uses it) → aliases matched on word boundaries against both the FP&A
-// client name and Brain's query. Add a line here when a new client goes into Brain.
+// Canonical name (as Brain uses it) → aliases. Aliases are used two ways, deliberately different:
+//  * MERGING FP&A rows into a Brain client: only when the FP&A client name, normalised and with a trailing
+//    legal suffix (LLC/Inc/Ltd/…) removed, EQUALS the canonical name or an alias exactly. A short alias such as
+//    'pel' therefore never pulls in an unrelated 'PEL Logistics'.
+//  * RESOLVING Brain's query string: fuzzy (see resolveClient) — it only picks a client, never merges rows.
+// Add a line here (with the exact FP&A/Xero legal name) when a new client goes into Brain.
 export const CLIENT_ALIASES = {
-  'RecNation': ['recnation', 'rec nation', 'rrvs holdings', 'recnation storage'],
+  'RecNation': ['recnation', 'rec nation', 'rrvs holdings', 'recnation storage', 'RRVS Holdings, LLC (RecNation Storage)'],
   'Smart Fog': ['smart fog', 'smartfog'],
   'Denver Beverage': ['denver beverage'],
   'Trusteel': ['trusteel', 'trusteel fabrications'],
@@ -23,28 +27,42 @@ export const CLIENT_ALIASES = {
   'Growth Horizons WM': ['growth horizons', 'growth horizons wm', 'growth horizons wealth management'],
   'Motto': ['motto'],
 };
+
 // Our own entities. Rows billed to them are intercompany and never shown; queries for them are refused.
-const INTERCO = /\b(indexed|brave\s*heart|brave\s*core)\b/i;
+// Matched on the lowercased name with every non-letter removed, as a substring — so 'Brave-Heart FZ - LLC',
+// 'IndexedAI Inc' and 'Brave Core' are all caught (the portal's own entity detection is substring-based too).
+// Over-matching only hides rows from Brain, which is the safe direction.
+const INTERCO_KEYS = ['indexed', 'braveheart', 'bravecore'];
+export const isInterco = s => { const t = String(s || '').toLowerCase().replace(/[^a-z]+/g, ''); return INTERCO_KEYS.some(k => t.includes(k)); };
 
 const norm = s => ` ${String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `;
 const hasWord = (hay, needle) => norm(hay).includes(norm(needle));
+const LEGAL_SUFFIX = / (llc|l l c|inc|incorporated|ltd|limited|corp|corporation|co|company|plc|lp|llp|fz|fze|fzco|fz llc|pte|pty|gmbh)$/;
+const key = s => { let t = norm(s).trim(); for (let i = 0; i < 3; i++) t = t.replace(LEGAL_SUFFIX, ''); return t; };
 
 function canonicalOf(rawClient) {
+  const k = key(rawClient);
   for (const [canon, aliases] of Object.entries(CLIENT_ALIASES)) {
-    if (hasWord(rawClient, canon) || aliases.some(a => hasWord(rawClient, a))) return canon;
+    if (k === key(canon) || aliases.some(a => k === key(a))) return canon;
   }
   return String(rawClient).trim();
 }
 
 // ── Months ───────────────────────────────────────────────────────────────────
+// Same rule as the portal's mOrd: 'Mon YYYY', full month names ('September 2026'), 'Sept', and a bare
+// month ('Nov') meaning BASE_YEAR 2026. Also accepts ISO 'YYYY-MM[-DD]'.
 const MO = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-function monthOrd(s) {
-  const t = String(s || '').trim();
-  let m = /^([A-Za-z]{3})[a-z]*\.?\s+(\d{4})$/.exec(t);
-  if (m) { const i = MO.findIndex(x => x.toLowerCase() === m[1].toLowerCase()); return i < 0 ? null : +m[2] * 12 + i; }
-  m = /^(\d{4})-(\d{2})/.exec(t);
-  if (m && +m[2] >= 1 && +m[2] <= 12) return +m[1] * 12 + (+m[2] - 1);
-  return null;
+const MOF = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+const BASE_YEAR = 2026;
+export function monthOrd(s) {
+  const t = String(s ?? '').trim();
+  let m = /^(\d{4})-(\d{2})(?:-\d{2}.*)?$/.exec(t);
+  if (m) return +m[2] >= 1 && +m[2] <= 12 ? +m[1] * 12 + (+m[2] - 1) : null;
+  m = /^([A-Za-z]+)\.?(?:\s+(\d{4}))?$/.exec(t);
+  if (!m) return null;
+  const w = m[1].toLowerCase();
+  const i = MO.findIndex((x, j) => w === x.toLowerCase() || w === MOF[j] || (j === 8 && w === 'sept'));
+  return i < 0 ? null : (m[2] ? +m[2] : BASE_YEAR) * 12 + i;
 }
 const ordName = o => (o == null ? '—' : `${MO[o % 12]} ${Math.floor(o / 12)}`);
 const isoDate = s => (/^\d{4}-\d{2}-\d{2}/.test(String(s || '')) ? String(s).slice(0, 10) : null);
@@ -63,19 +81,20 @@ const OPEN = new Set(['Invoiced', 'Partial', 'Overdue']);
 
 // Reduce the raw forecast_data row to the only things Brain may see. Raw AR rows never leave here:
 // the returned objects carry no id, notes, entity, fee, interbank, ibPct, cash or source.
-export function brainView(row) {
+export function brainView(row, now = new Date()) {
   const ct = row.ct_map || {};
   const tomb = new Set(Object.keys((ct['__tomb__||ar_fcst'] || {}).ids || {}));
   const setting = (ct['__settings__||booksClosedThrough'] || {}).value;
   let booksClosed, booksClosedAuto = false;
   if (setting && monthOrd(setting) != null) booksClosed = monthOrd(setting);
-  else { const d = new Date(); booksClosed = d.getUTCFullYear() * 12 + d.getUTCMonth() - 1; booksClosedAuto = true; }
+  else { booksClosed = now.getUTCFullYear() * 12 + now.getUTCMonth() - 1; booksClosedAuto = true; }
+  const today = now.toISOString().slice(0, 10), curOrd = now.getUTCFullYear() * 12 + now.getUTCMonth();
 
   const rows = [];
   for (const r of row.ar_fcst || []) {
     if (!r || tomb.has(String(r.id))) continue;
     const raw = String(r.client || '').trim();
-    if (!raw || INTERCO.test(raw)) continue;
+    if (!raw || isInterco(raw)) continue;
     const fx = Number(r.fx) > 0 ? Number(r.fx) : 1;
     const amt = Number(r.amount);
     const incl = Number.isFinite(amt) && amt !== 0 ? amt * fx : Number(r.usdValue) || 0;
@@ -95,7 +114,12 @@ export function brainView(row) {
       incl: r2(incl), tax: r2(tax), excl: r2(incl - tax), taxRecorded,
     });
   }
-  return { rows, booksClosed, booksClosedAuto, updatedAt: row.updated_at || null };
+  // Coverage: ar_fcst only holds invoices from a certain month on (older billing was never loaded). Every
+  // response states that start month so a total is never read as lifetime billing.
+  const ords = rows.filter(r => BOOKED.has(r.status) && r.invOrd != null).map(r => r.invOrd);
+  const allOrds = rows.filter(r => r.invOrd != null).map(r => r.invOrd);
+  const startOrd = ords.length ? Math.min(...ords) : allOrds.length ? Math.min(...allOrds) : null;
+  return { rows, booksClosed, booksClosedAuto, updatedAt: row.updated_at || null, startOrd, today, curOrd };
 }
 
 export function clientIndex(view) {
@@ -111,7 +135,7 @@ export function clientIndex(view) {
 export function resolveClient(view, query) {
   const q = String(query || '').trim();
   if (!q || !norm(q).trim()) return { error: 'Please give a client name.' };
-  if (INTERCO.test(q)) return { error: 'That name is one of our own entities (intercompany). Intercompany billing is excluded from Brain — no client data to show.' };
+  if (isInterco(q)) return { error: 'That name is one of our own entities (intercompany). Intercompany billing is excluded from Brain — no client data to show.' };
   const idx = clientIndex(view);
   const names = [...idx.keys()];
   const aliasesOf = c => [c, ...(CLIENT_ALIASES[c] || []), ...idx.get(c)];
@@ -124,14 +148,21 @@ export function resolveClient(view, query) {
   if (cand.length > 1) return { error: `"${q}" matches more than one client: ${cand.sort().join(', ')}. Please be more specific.` };
   // 3) a known Brain client with no FP&A rows yet
   const known = Object.keys(CLIENT_ALIASES).find(c => [c, ...CLIENT_ALIASES[c]].some(a => norm(a) === norm(q) || hasWord(q, a)));
-  if (known) return { error: `No AR invoices are recorded in FP&A for ${known} yet.` };
+  if (known) return { error: `No AR invoices are recorded in FP&A for ${known}${since(view)}.` };
   return { error: `No client found matching "${q}".` };
+}
+
+const since = view => (view.startOrd == null ? '' : ` since ${ordName(view.startOrd)}`);
+function coverage(view) {
+  return view.startOrd == null
+    ? 'Coverage: no AR invoices are recorded in Indexed FP&A yet.'
+    : `Coverage: AR records in Indexed FP&A start ${ordName(view.startOrd)}; earlier billing and payments are not covered, so totals are NOT lifetime figures.`;
 }
 
 function footer(view) {
   const bc = `${ordName(view.booksClosed)}${view.booksClosedAuto ? ' (auto)' : ''}`;
   const asOf = view.updatedAt ? new Date(view.updatedAt).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'unknown';
-  return `\n\n---\nSource: Indexed FP&A · books closed through ${bc} · data as of ${asOf} · amounts in USD`;
+  return `\n\n---\n${coverage(view)}\nSource: Indexed FP&A · books closed through ${bc} · data as of ${asOf} · amounts in USD`;
 }
 
 function taxNote(rows) {
@@ -154,6 +185,7 @@ const DEFS = [
   'tax-incl = invoice total incl. sales tax/VAT; tax-excl = tax-incl minus recorded tax; tax is $0 where none is recorded;',
   'data refresh = live read of Indexed FP&A; actuals are reconciled monthly from Xero when books close.',
   'Covers customer invoices and payments only.',
+  'Coverage: FP&A AR records start at a fixed month (stated in every response); earlier billing is not included, so totals are not lifetime figures.',
 ].join(' ');
 
 // ── Tool bodies (pure: view in, text out) ────────────────────────────────────
@@ -176,9 +208,14 @@ function monthArg(v, label) {
   return o;
 }
 
-// Draft rows are planned invoices. Those dated in closed months are stale (the portal also drops them from
-// its forecast), so only drafts invoicing after the books-closed month count as upcoming — always as forecast.
-const isUpcoming = (view, r) => r.status === 'Draft' && (r.invOrd == null ? (r.cashOrd ?? -1) > view.booksClosed : r.invOrd > view.booksClosed);
+// Draft rows are planned invoices. Same rule as the portal's closedPipelineRows: a draft whose expected cash
+// month is in a closed month is stale; otherwise it is still forecast inflow (by cash month, falling back to
+// invoice month) — even if its planned invoice month has already passed.
+const isUpcoming = (view, r) => r.status === 'Draft' && ((r.cashOrd ?? r.invOrd) ?? -1) > view.booksClosed;
+// An open invoice counts toward the collection rate only once it is due: Overdue, a due date on/before today,
+// or (no due date) its expected collection month has ended. Paid invoices always count.
+const isDue = (view, r) => r.status === 'Paid' || r.status === 'Overdue'
+  || (r.dueDate ? r.dueDate <= view.today : r.cashOrd != null ? r.cashOrd < view.curOrd : r.invOrd != null && r.invOrd < view.curOrd);
 
 export function clientBilling(view, { client, from_month, to_month }) {
   const res = resolveClient(view, client);
@@ -201,7 +238,7 @@ export function clientBilling(view, { client, from_month, to_month }) {
 
   const range = from != null || to != null ? ` (${from != null ? ordName(from) : 'start'} – ${to != null ? ordName(to) : 'latest'})` : '';
   const lines = [`## ${res.client} — billing & collections${range}`, ''];
-  if (!months.size) lines.push('No billed or collected invoices in this period.');
+  if (!months.size) lines.push(`No billed or collected invoices in this period${from == null ? since(view) : ''}.`);
   else {
     lines.push('| Month | Invoices billed | Billed (tax-excl) | Tax | Billed (tax-incl) | Collected (tax-excl) | Collected (tax-incl) |', '|---|---|---|---|---|---|---|');
     [...months.keys()].sort((a, b) => a - b).forEach(o => {
@@ -231,15 +268,22 @@ export function clientPaymentHistory(view, { client }) {
   const sum = (a, k = 'incl') => a.reduce((s, r) => s + r[k], 0);
 
   const lines = [`## ${res.client} — payment history`, ''];
-  if (!booked.length) lines.push('No issued invoices recorded yet.');
+  if (!booked.length) lines.push(`No issued invoices recorded${since(view)}.`);
   else {
-    lines.push(`**Collection rate:** ${paid.length} of ${booked.length} issued invoices fully paid (${pct(paid.length, booked.length)} by count) · ${usd(sum(paid))} of ${usd(sum(booked))} (${pct(sum(paid), sum(booked))} by value, tax-incl). Open invoices that are not yet due count as unpaid.`);
-    const dated = paid.filter(r => r.invoiceDate && r.paymentDate);
+    const due = booked.filter(r => isDue(view, r));
+    const notDue = booked.filter(r => !isDue(view, r));
+    if (due.length) lines.push(`**Collection rate (invoices due so far):** ${paid.length} of ${due.length} due invoice(s) fully paid (${pct(paid.length, due.length)} by count) · ${usd(sum(paid))} of ${usd(sum(due))} (${pct(sum(paid), sum(due))} by value, tax-incl).`);
+    else lines.push('**Collection rate:** not yet measurable — no invoice has fallen due yet.');
+    if (notDue.length) lines.push(`**Open, not yet due:** ${notDue.length} invoice(s), ${usd(sum(notDue))} tax-incl — excluded from the collection rate.`);
+    const both = paid.filter(r => r.invoiceDate && r.paymentDate);
+    const dated = both.filter(r => r.paymentDate >= r.invoiceDate);
+    const preDated = both.length - dated.length;
     const monthly = paid.filter(r => r.invOrd != null && r.payOrd != null);
     if (dated.length) {
       const d = dated.map(r => dayDiff(r.invoiceDate, r.paymentDate));
       lines.push(`**Time to pay:** average ${Math.round(d.reduce((s, v) => s + v, 0) / d.length)} days from invoice date to payment date (${dated.length} invoice(s) with both dates recorded).`);
     }
+    if (preDated) lines.push(`**Time to pay (days):** ${preDated} paid invoice(s) excluded because the recorded payment date is before the invoice date (prepayment or a data-entry issue).`);
     if (monthly.length) {
       const d = monthly.map(r => Math.max(0, r.payOrd - r.invOrd));
       lines.push(`**Time to pay (month granularity):** average ${(d.reduce((s, v) => s + v, 0) / d.length).toFixed(1)} month(s) from invoice month to payment month across ${monthly.length} paid invoice(s); ${d.filter(v => v === 0).length} paid in the invoice month, ${d.filter(v => v === 1).length} the month after, ${d.filter(v => v >= 2).length} two or more months later.`);
@@ -265,7 +309,7 @@ export function clientPaymentHistory(view, { client }) {
   if (!upcoming.length) lines.push('None planned.');
   else {
     lines.push('| Planned invoice month | Tax-excl | Tax | Tax-incl | Expected collection month |', '|---|---|---|---|---|');
-    upcoming.forEach(r => lines.push(`| ${ordName(r.invOrd)} | ${usd(r.excl)} | ${usd(r.tax)} | ${usd(r.incl)} | ${ordName(r.cashOrd)} |`));
+    upcoming.forEach(r => lines.push(`| ${ordName(r.invOrd)}${r.invOrd != null && r.invOrd <= view.booksClosed ? ' (planned date passed, not yet issued)' : ''} | ${usd(r.excl)} | ${usd(r.tax)} | ${usd(r.incl)} | ${ordName(r.cashOrd)} |`));
     lines.push(`Forecast total: ${usd(sum(upcoming))} tax-incl. These are planned amounts and may change; they are not included in billed or collection figures.`);
   }
 

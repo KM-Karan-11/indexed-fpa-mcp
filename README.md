@@ -49,7 +49,9 @@ Then set environment variables (Railway dashboard → Variables, or `railway var
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `MCP_AUTH_TOKEN` | **yes for prod** | Comma-separated per-person tokens, each `label:token` — e.g. `karan:abc123,anjan:def456`. Any match authorizes; revoke one person by deleting their entry and redeploying. |
+| `MCP_AUTH_TOKEN` | **yes** | Comma-separated per-person tokens, each `label:token` — e.g. `karan:abc123,anjan:def456`. Any match authorizes; revoke one person by deleting their entry and redeploying. If unset (or no valid entry), `/mcp` returns **503** — it fails closed. |
+| `MCP_ALLOW_OPEN` | local dev only | `1` makes `/mcp` open when `MCP_AUTH_TOKEN` is unset (e.g. for `test-client.js`). Never set on Railway. |
+| `BRAIN_MCP_TOKEN` | for Brain | See the Brain section below. |
 | `SUPABASE_SERVICE_KEY` | for comment tools | service_role key (Supabase → Settings → API). |
 
 Generate a token per person: `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`.
@@ -90,8 +92,9 @@ A separate, read-only MCP endpoint for **Indexed Brain** (client questions for p
 **Auth:** `BRAIN_MCP_TOKEN` env var — comma-separated `label:token` list, same format as `MCP_AUTH_TOKEN`.
 - `Authorization: Bearer <token>` header **only** — `?token=` query strings are refused (they leak into logs).
 - Strict separation: Brain tokens are rejected on `/mcp`, `MCP_AUTH_TOKEN` tokens are rejected on `/brain/mcp`, and session ids never cross between the two endpoints. If any token appears in both lists, `/brain/mcp` is disabled.
-- Fails closed: if `BRAIN_MCP_TOKEN` is unset, `/brain/mcp` returns 503 (unlike `/mcp`'s open dev mode).
-- **Revoke:** remove (or rotate) the entry in `BRAIN_MCP_TOKEN` on Railway and redeploy. Existing sessions end on redeploy.
+- Fails closed: if `BRAIN_MCP_TOKEN` is unset or has no valid entry, `/brain/mcp` returns 503. Entries must be `label:token` with a token of at least 24 characters; anything else (`brain`, `:`, `x:`, short tokens) is ignored with an error in the log. Whitespace around `:` is trimmed. The `Bearer` scheme is case-insensitive on both endpoints.
+- Stateless: each POST gets a fresh server and nothing is kept between requests (no session ids, GET/DELETE → 405), so Brain traffic can't accumulate memory. Request bodies are parsed only after auth, capped at 256 KB.
+- **Revoke:** remove (or rotate) the entry in `BRAIN_MCP_TOKEN` on Railway and redeploy.
 
 **Tools (3, read-only, nothing else registered — no write tools, resources or prompts):**
 
@@ -105,13 +108,16 @@ A separate, read-only MCP endpoint for **Indexed Brain** (client questions for p
 - **billed** = invoice total issued (statuses Invoiced / Partial / Paid / Overdue). Draft rows are never in billed.
 - **collected** = what the client paid, **gross** (before our payment-processing / interbank fees). Fully paid invoices only; partially paid invoices are listed but not counted (the amount received so far isn't tracked).
 - **tax-incl** = the FP&A amount (= Xero invoice total). **tax-excl** = amount − `tax`. AR rows have an optional `tax` field (invoice currency); where absent, tax is $0 and the response says so. Non-USD invoices are converted at the invoice's own FX rate.
-- **upcoming (forecast)** = Draft rows with an invoice month after "books closed through" (drafts in closed months are stale and dropped, as the portal does).
+- **upcoming (forecast)** = Draft rows whose expected cash month (else invoice month) is after "books closed through" — the portal's own stale-pipeline rule. A draft whose planned invoice month has passed but whose cash month is still open is shown, marked "planned date passed".
+- **collection rate** = paid ÷ invoices that are due (Paid, Overdue, due date on/before today, or — with no due date — expected collection month already ended). Open invoices not yet due are reported separately.
+- **time to pay (days)** excludes invoices whose payment date is before the invoice date (counted in a note).
+- **coverage** = FP&A AR records start at a fixed month (Nov 2026 in production today); every response states it, and totals are never lifetime figures.
 - **data refresh** = live read of FP&A on every call; actuals reconciled monthly from Xero when books close.
 
-**Always excluded:** tombstoned rows, intercompany rows (client name contains Indexed / Braveheart / Bravecore — asking for "Indexed" returns an intercompany notice), row ids, invoice numbers, notes, entity codes, fees / interbank / net-of-fee cash, and every non-AR column. Brain reads only `ar_fcst, ct_map, updated_at` from Supabase (`ct_map` only for tombstones and the books-closed setting) and never runs the portal sandbox.
+**Always excluded:** tombstoned rows, intercompany rows (client name, with punctuation/spaces removed, contains indexed / braveheart / bravecore — so "Brave-Heart", "IndexedAI" are caught too; asking for "Indexed" returns an intercompany notice), row ids, invoice numbers, notes, entity codes, fees / interbank / net-of-fee cash, and every non-AR column. Brain reads only `ar_fcst, ct_map, updated_at` from Supabase (`ct_map` only for tombstones and the books-closed setting) and never runs the portal sandbox.
 
-**Client names:** alias table `CLIENT_ALIASES` in `brain.js` (e.g. RecNation ↔ "RRVS Holdings, LLC (RecNation Storage)", PEL ↔ "Private EquityList", Growth Horizons WM ↔ "Growth Horizons Wealth Management LLC"), then case-insensitive substring. Ambiguous → candidate names; unknown → "No client found" (no other client's data). Add a line there when a new client joins Brain.
+**Client names:** alias table `CLIENT_ALIASES` in `brain.js` (e.g. RecNation ↔ "RRVS Holdings, LLC (RecNation Storage)", PEL ↔ "Private EquityList", Growth Horizons WM ↔ "Growth Horizons Wealth Management LLC"), Rows are merged into a Brain client only when the FP&A name (normalised, trailing LLC/Inc/Ltd… removed) equals the canonical name or an alias exactly — so "PEL Logistics" never lands in PEL. Brain's query is matched more loosely (aliases, then case-insensitive substring) but that only chooses a client. Ambiguous → candidate names; unknown → "No client found" (no other client's data). Add a line there when a new client joins Brain.
 
 **Audit:** every Brain tool call logs one JSON line to stdout (Railway logs): `{"audit":"brain","ts","who"(token label),"tool","client","from","to","rows"}`. Tokens are never logged. Errors returned to Brain are generic (no stack traces, URLs or keys).
 
-Every response ends with: `Source: Indexed FP&A · books closed through <month> · data as of <updated_at> · amounts in USD`.
+Every response ends with `Coverage: AR records in Indexed FP&A start <month>; …` and `Source: Indexed FP&A · books closed through <month> · data as of <updated_at> · amounts in USD`.
