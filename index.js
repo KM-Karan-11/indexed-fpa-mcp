@@ -4,6 +4,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { z } from 'zod';
 import { hydrate, portalSupabaseConfig } from './portal.js';
+import { buildBrainServer } from './brain.js';
 
 // The portal derives invoiceMonth/cashMonth via new Date(iso).getMonth() in the browser's
 // local time (UTC+4). Pin the server to UTC so a west-of-UTC host can't shift a 1st-of-month
@@ -39,6 +40,16 @@ async function sbGet() {
   const { url } = await ensureSB();
   const res = await fetch(`${url}/rest/v1/forecast_data?id=eq.1&select=*`, { headers: await sbHeaders() });
   if (!res.ok) throw new Error(`Supabase GET failed: ${await res.text()}`);
+  const rows = await res.json();
+  if (!rows.length) throw new Error('forecast_data row id=1 not found');
+  return rows[0];
+}
+
+// Brain reads only the columns its AR-only tools need — never AP, bank, actuals or overrides.
+async function sbGetBrain() {
+  const { url } = await ensureSB();
+  const res = await fetch(`${url}/rest/v1/forecast_data?id=eq.1&select=ar_fcst,ct_map,updated_at`, { headers: await sbHeaders() });
+  if (!res.ok) throw new Error(`Supabase GET failed: HTTP ${res.status}`);
   const rows = await res.json();
   if (!rows.length) throw new Error('forecast_data row id=1 not found');
   return rows[0];
@@ -1250,23 +1261,37 @@ app.use(express.json({ limit: '20mb' }));
 // Auth gate. MCP_AUTH_TOKEN holds a comma-separated list of allowed tokens, each optionally
 // "label:token" (e.g. "karan:abc123,anjan:def456"). Any match authorizes; revoke one person by
 // deleting their entry. If unset, /mcp is open (local dev only). /health always stays open.
-const AUTH_TOKENS = (process.env.MCP_AUTH_TOKEN || '')
+const parseTokens = v => (v || '')
   .split(',').map(s => s.trim()).filter(Boolean)
-  .map(s => { const i = s.indexOf(':'); return i > 0 ? { label: s.slice(0, i), token: s.slice(i + 1) } : { label: 'token', token: s }; });
+  .map(s => { const i = s.indexOf(':'); return i > 0 ? { label: s.slice(0, i), token: s.slice(i + 1) } : { label: 'token', token: s }; })
+  .filter(t => t.token);
+const AUTH_TOKENS = parseTokens(process.env.MCP_AUTH_TOKEN);
+// Indexed Brain has its own token list and its own endpoint (/brain/mcp). The two lists are strictly
+// separate: a Brain token is refused on /mcp (even in /mcp's open dev mode) and a main token is never
+// accepted on /brain/mcp. If a token appears in both lists, Brain is disabled (fail closed).
+let BRAIN_TOKENS = parseTokens(process.env.BRAIN_MCP_TOKEN);
+if (BRAIN_TOKENS.some(b => AUTH_TOKENS.some(t => t.token === b.token))) {
+  console.error('BRAIN_MCP_TOKEN shares a token with MCP_AUTH_TOKEN — /brain/mcp disabled until they are distinct.');
+  BRAIN_TOKENS = [];
+}
 
-function tokenMatch(provided) {
-  const a = Buffer.from(provided);
-  for (const t of AUTH_TOKENS) {
+function tokenMatch(provided, list = AUTH_TOKENS) {
+  const a = Buffer.from(String(provided));
+  let hit = null;
+  for (const t of list) {
     const b = Buffer.from(t.token);
-    if (a.length === b.length && timingSafeEqual(a, b)) return t.label;
+    if (a.length === b.length && timingSafeEqual(a, b) && !hit) hit = t.label;
   }
-  return null;
+  return hit;
 }
 
 app.use('/mcp', (req, res, next) => {
-  if (!AUTH_TOKENS.length) return next();
   const hdr = req.headers['authorization'] || '';
   const provided = hdr.startsWith('Bearer ') ? hdr.slice(7) : (req.query.token || '');
+  if (provided && BRAIN_TOKENS.length && tokenMatch(provided, BRAIN_TOKENS)) {
+    res.status(401).json({ error: 'Unauthorized — missing or invalid token' }); return;
+  }
+  if (!AUTH_TOKENS.length) return next();
   const who = provided && tokenMatch(provided);
   if (!who) { res.status(401).json({ error: 'Unauthorized — missing or invalid token' }); return; }
   req.mcpUser = who;
@@ -1309,6 +1334,62 @@ app.delete('/mcp', async (req, res) => {
   res.status(204).end();
 });
 
+// ── Indexed Brain endpoint (/brain/mcp) ──────────────────────────────────────
+// Read-only, AR-only tools (see brain.js). Bearer header only — a ?token= query is refused because
+// query strings end up in proxy/access logs. Fails closed (503) when BRAIN_MCP_TOKEN is unset.
+app.use('/brain', (req, res, next) => {
+  if (!BRAIN_TOKENS.length) { res.status(503).json({ error: 'Brain endpoint not configured' }); return; }
+  const hdr = req.headers['authorization'] || '';
+  const provided = hdr.startsWith('Bearer ') ? hdr.slice(7) : '';
+  const who = provided && !('token' in req.query) && tokenMatch(provided, BRAIN_TOKENS);
+  if (!who) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  req.brainUser = who;
+  next();
+});
+
+const brainTransports = {}; // separate from `transports`: /mcp session ids are never valid here, and vice versa
+
+function brainSession(req, res) {
+  const sid = req.headers['mcp-session-id'];
+  const s = sid && brainTransports[sid];
+  if (!s || s.who !== req.brainUser) { res.status(404).json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Session not found' } }); return null; }
+  return s.transport;
+}
+
+app.post('/brain/mcp', async (req, res) => {
+  try {
+    if (req.headers['mcp-session-id']) {
+      const t = brainSession(req, res); if (!t) return;
+      await t.handleRequest(req, res, req.body);
+      return;
+    }
+    const who = req.brainUser;
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      onsessioninitialized: id => { brainTransports[id] = { transport, who }; },
+    });
+    transport.onclose = () => { if (transport.sessionId) delete brainTransports[transport.sessionId]; };
+    await buildBrainServer({ fetchRow: sbGetBrain, who }).connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (e) {
+    console.error('brain transport error:', e?.message || e);
+    if (!res.headersSent) res.status(500).json({ jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Internal error' } });
+  }
+});
+
+app.get('/brain/mcp', async (req, res) => {
+  if (!req.headers['mcp-session-id']) { res.status(400).json({ error: 'Invalid or missing session ID' }); return; }
+  const t = brainSession(req, res); if (!t) return;
+  await t.handleRequest(req, res);
+});
+
+app.delete('/brain/mcp', async (req, res) => {
+  const sid = req.headers['mcp-session-id'];
+  const s = sid && brainTransports[sid];
+  if (s && s.who === req.brainUser) { await s.transport.close(); delete brainTransports[sid]; }
+  res.status(204).end();
+});
+
 app.get('/health', async (_, res) => {
   try {
     const { p } = await withPortal('conso');
@@ -1318,6 +1399,13 @@ app.get('/health', async (_, res) => {
   }
 });
 
+// Last-resort error handler (e.g. malformed JSON bodies): generic JSON, never a stack trace.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status && err.status >= 400 && err.status < 500 ? err.status : 500;
+  res.status(status).json({ error: status < 500 ? 'Bad request' : 'Internal error' });
+});
+
 process.on('unhandledRejection', e => console.warn('unhandledRejection (ignored):', e?.message || e));
 
-app.listen(PORT, () => console.log(`Indexed FP&A MCP v2 on port ${PORT}${DRY_RUN ? ' [DRY RUN]' : ''}`));
+app.listen(PORT, () => console.log(`Indexed FP&A MCP v2 on port ${PORT}${DRY_RUN ? ' [DRY RUN]' : ''} · /brain/mcp ${BRAIN_TOKENS.length ? `enabled (${BRAIN_TOKENS.map(t => t.label).join(', ')})` : 'disabled'}`));

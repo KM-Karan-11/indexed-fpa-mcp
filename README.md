@@ -80,3 +80,38 @@ https://<app>.railway.app/mcp?token=<their-token>
 - `GET /health` hydrates a full portal session and reports the actual months — good smoke test.
 - The portal auto-pushes its **entire state** when a user edits there. If someone keeps a stale portal tab open for hours and then edits, their push can overwrite changes made through Claude in the meantime. Refreshing the portal (or "Pull latest") before editing avoids this — same rule as between two human users.
 - Xero imports through Claude: attach the Xero .xlsx in chat, Claude converts the sheet to raw rows and calls `import_xero_data`; the portal's own parser processes them.
+
+## Brain endpoint (`/brain/mcp`) — Indexed Brain, AR only
+
+A separate, read-only MCP endpoint for **Indexed Brain** (client questions for proposals / account reviews: "what have they spent, did they pay on time"). Brain must never see vendor, AP, bank/cash balance, P&L, margin, CF-statement or comment data, so it does **not** use `/mcp` at all.
+
+**URL:** `https://<app>.railway.app/brain/mcp`
+
+**Auth:** `BRAIN_MCP_TOKEN` env var — comma-separated `label:token` list, same format as `MCP_AUTH_TOKEN`.
+- `Authorization: Bearer <token>` header **only** — `?token=` query strings are refused (they leak into logs).
+- Strict separation: Brain tokens are rejected on `/mcp`, `MCP_AUTH_TOKEN` tokens are rejected on `/brain/mcp`, and session ids never cross between the two endpoints. If any token appears in both lists, `/brain/mcp` is disabled.
+- Fails closed: if `BRAIN_MCP_TOKEN` is unset, `/brain/mcp` returns 503 (unlike `/mcp`'s open dev mode).
+- **Revoke:** remove (or rotate) the entry in `BRAIN_MCP_TOKEN` on Railway and redeploy. Existing sessions end on redeploy.
+
+**Tools (3, read-only, nothing else registered — no write tools, resources or prompts):**
+
+| Tool | Returns |
+|---|---|
+| `list_clients` | Client names with AR in FP&A and the FP&A/Xero names each maps to. No amounts. |
+| `get_client_billing {client, from_month?, to_month?}` | Per month: billed (tax-excl, tax, tax-incl) by invoice month; collected (tax-excl, tax-incl) by payment month; totals. |
+| `get_client_payment_history {client}` | Collection rate (count & value), time to pay (days where invoice + payment dates exist, else months), on-time rate where due dates exist, open invoices with expected collection month, upcoming **forecast** invoices, last 12 paid invoices. |
+
+**Definitions** (also in every tool description):
+- **billed** = invoice total issued (statuses Invoiced / Partial / Paid / Overdue). Draft rows are never in billed.
+- **collected** = what the client paid, **gross** (before our payment-processing / interbank fees). Fully paid invoices only; partially paid invoices are listed but not counted (the amount received so far isn't tracked).
+- **tax-incl** = the FP&A amount (= Xero invoice total). **tax-excl** = amount − `tax`. AR rows have an optional `tax` field (invoice currency); where absent, tax is $0 and the response says so. Non-USD invoices are converted at the invoice's own FX rate.
+- **upcoming (forecast)** = Draft rows with an invoice month after "books closed through" (drafts in closed months are stale and dropped, as the portal does).
+- **data refresh** = live read of FP&A on every call; actuals reconciled monthly from Xero when books close.
+
+**Always excluded:** tombstoned rows, intercompany rows (client name contains Indexed / Braveheart / Bravecore — asking for "Indexed" returns an intercompany notice), row ids, invoice numbers, notes, entity codes, fees / interbank / net-of-fee cash, and every non-AR column. Brain reads only `ar_fcst, ct_map, updated_at` from Supabase (`ct_map` only for tombstones and the books-closed setting) and never runs the portal sandbox.
+
+**Client names:** alias table `CLIENT_ALIASES` in `brain.js` (e.g. RecNation ↔ "RRVS Holdings, LLC (RecNation Storage)", PEL ↔ "Private EquityList", Growth Horizons WM ↔ "Growth Horizons Wealth Management LLC"), then case-insensitive substring. Ambiguous → candidate names; unknown → "No client found" (no other client's data). Add a line there when a new client joins Brain.
+
+**Audit:** every Brain tool call logs one JSON line to stdout (Railway logs): `{"audit":"brain","ts","who"(token label),"tool","client","from","to","rows"}`. Tokens are never logged. Errors returned to Brain are generic (no stack traces, URLs or keys).
+
+Every response ends with: `Source: Indexed FP&A · books closed through <month> · data as of <updated_at> · amounts in USD`.
